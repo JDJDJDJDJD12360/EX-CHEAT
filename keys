@@ -1,0 +1,103 @@
+import base64
+import json
+import secrets
+import time
+import discord
+from discord import app_commands
+import requests
+
+DISCORD_TOKEN = "YOUR_DISCORD_BOT_TOKEN"
+GUILD_ID = 123456789012345678
+
+GITHUB_TOKEN = "ghp_YOUR_GITHUB_PERSONAL_ACCESS_TOKEN"  # repo 권한 필요
+GITHUB_OWNER = "YOUR_USERNAME"
+GITHUB_REPO = "YOUR_REPO"
+KEYS_PATH = "keys.json"
+BRANCH = "main"
+
+
+def github_get_keys():
+    url = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/contents/{KEYS_PATH}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+    }
+    res = requests.get(url, headers=headers, params={"ref": BRANCH}, timeout=10)
+    if res.status_code == 404:
+        return {}, None
+    res.raise_for_status()
+    payload = res.json()
+    raw = base64.b64decode(payload["content"]).decode("utf-8")
+    return json.loads(raw), payload["sha"]
+
+
+def github_save_keys(data: dict, sha: str | None, commit_msg: str):
+    url = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/contents/{KEYS_PATH}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+    }
+    encoded = base64.b64encode(json.dumps(data, indent=2).encode("utf-8")).decode("utf-8")
+    body = {
+        "message": commit_msg,
+        "content": encoded,
+        "branch": BRANCH,
+    }
+    if sha:
+        body["sha"] = sha
+    res = requests.put(url, headers=headers, json=body, timeout=10)
+    res.raise_for_status()
+
+
+intents = discord.Intents.default()
+client = discord.Client(intents=intents)
+tree = app_commands.CommandTree(client)
+guild_obj = discord.Object(id=GUILD_ID)
+
+
+@tree.command(name="genkey", description="Generate EX CHEAT key on GitHub", guild=guild_obj)
+@app_commands.describe(hours="Valid duration in hours (0 = lifetime)")
+async def genkey_cmd(interaction: discord.Interaction, hours: int = 24):
+    await interaction.response.defer(ephemeral=True)
+    new_key = "EX-" + secrets.token_hex(6).upper()
+    now = int(time.time())
+    expires_at = 0 if hours <= 0 else now + (hours * 3600)
+
+    keys, sha = github_get_keys()
+    keys[new_key] = {
+        "created_by": str(interaction.user.id),
+        "created_at": now,
+        "expires_at": expires_at,
+        "revoked": False,
+    }
+    github_save_keys(keys, sha, f"Add key {new_key}")
+
+    dur_text = "LIFETIME" if expires_at == 0 else f"{hours}h (<t:{expires_at}:R>)"
+    await interaction.followup.send(
+        f"**EX CHEAT Key Created**\nKey: `{new_key}`\nDuration: {dur_text}",
+        ephemeral=True,
+    )
+
+
+@tree.command(name="revokekey", description="Revoke an existing EX CHEAT key", guild=guild_obj)
+@app_commands.describe(key="Target key to revoke")
+async def revokekey_cmd(interaction: discord.Interaction, key: str):
+    await interaction.response.defer(ephemeral=True)
+    clean_key = key.strip()
+    keys, sha = github_get_keys()
+    if clean_key not in keys:
+        await interaction.followup.send("Key not found.", ephemeral=True)
+        return
+    keys[clean_key]["revoked"] = True
+    github_save_keys(keys, sha, f"Revoke key {clean_key}")
+    await interaction.followup.send(f"Revoked `{clean_key}`.", ephemeral=True)
+
+
+@client.event
+async def on_ready():
+    await tree.sync(guild=guild_obj)
+    print(f"EX CHEAT Key Bot online: {client.user}")
+
+
+if __name__ == "__main__":
+    client.run(DISCORD_TOKEN)
